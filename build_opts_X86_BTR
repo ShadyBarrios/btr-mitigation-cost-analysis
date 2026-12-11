@@ -1,0 +1,2 @@
+BUILD_ISA=y
+USE_X86_ISA=y

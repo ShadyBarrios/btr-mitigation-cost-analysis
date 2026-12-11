@@ -1,0 +1,119 @@
+diff --git a/src/cpu/pred/BranchPredictor.py b/src/cpu/pred/BranchPredictor.py
+index 4ab5445..8a512f6 100644
+--- a/src/cpu/pred/BranchPredictor.py
++++ b/src/cpu/pred/BranchPredictor.py
+@@ -316,6 +316,16 @@ class BranchPredictor(SimObject):
+         "in modern server CPUs: https://ieeexplore.ieee.org/document/9246215",
+     )
+ 
++    btrFullFlushEnabled = Param.Bool(
++        False,
++        "Periodically flush BTB and indirect predictor as a BTR mitigation",
++    )
++    btrFullFlushEveryLookups = Param.Unsigned(
++        0,
++        "Flush BTB and indirect predictor every N branch predictor lookups; "
++        "0 disables periodic flushing",
++    )
++
+ 
+ class LocalBP(ConditionalPredictor):
+     type = "LocalBP"
+diff --git a/src/cpu/pred/bpred_unit.cc b/src/cpu/pred/bpred_unit.cc
+index 80b8685..34f7455 100644
+--- a/src/cpu/pred/bpred_unit.cc
++++ b/src/cpu/pred/bpred_unit.cc
+@@ -61,6 +61,8 @@ BPredUnit::BPredUnit(const Params &params)
+       requiresBTBHit(params.requiresBTBHit),
+       updateBTBAtSquash(params.updateBTBAtSquash),
+       instShiftAmt(params.instShiftAmt),
++      btrFullFlushEnabled(params.btrFullFlushEnabled),
++      btrFullFlushEveryLookups(params.btrFullFlushEveryLookups),
+       predHist(numThreads),
+       btb(params.btb),
+       ras(params.ras),
+@@ -81,6 +83,26 @@ BPredUnit::pmuProbePoint(const char *name)
+     return ptr;
+ }
+ 
++void
++BPredUnit::maybeBtrFullFlush()
++{
++    if (!btrFullFlushEnabled || btrFullFlushEveryLookups == 0) {
++        return;
++    }
++
++    if (++btrLookupsSinceFlush < btrFullFlushEveryLookups) {
++        return;
++    }
++
++    btrLookupsSinceFlush = 0;
++    btb->memInvalidate();
++    if (iPred) {
++        iPred->reset();
++    }
++    stats.btrFullFlushes++;
++    DPRINTF(Branch, "BTR mitigation: flushed BTB and indirect predictor\n");
++}
++
+ void
+ BPredUnit::regProbePoints()
+ {
+@@ -135,6 +157,8 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
+     // Save off branch stuff into `hist` so we can correct the predictor
+     // if prediction was wrong.
+ 
++    maybeBtrFullFlush();
++
+     BranchType brType = getBranchType(inst);
+     hist = new PredictorHistory(tid, seqNum, pc.instAddr(), inst);
+ 
+@@ -806,7 +830,9 @@ BPredUnit::BPredUnitStats::BPredUnitStats(BPredUnit *bp)
+       ADD_STAT(indirectMisses, statistics::units::Count::get(),
+                "Number of indirect misses."),
+       ADD_STAT(indirectMispredicted, statistics::units::Count::get(),
+-               "Number of mispredicted indirect branches.")
++               "Number of mispredicted indirect branches."),
++      ADD_STAT(btrFullFlushes, statistics::units::Count::get(),
++               "Number of BTR mitigation full predictor flushes.")
+ 
+ {
+     using namespace statistics;
+diff --git a/src/cpu/pred/bpred_unit.hh b/src/cpu/pred/bpred_unit.hh
+index f3acd12..5e79254 100644
+--- a/src/cpu/pred/bpred_unit.hh
++++ b/src/cpu/pred/bpred_unit.hh
+@@ -448,6 +448,13 @@ class BPredUnit : public SimObject
+     /** Number of bits to shift instructions by for predictor addresses. */
+     const unsigned instShiftAmt;
+ 
++    /** BTR mitigation: periodically flush BTB + indirect predictor. */
++    const bool btrFullFlushEnabled;
++    const unsigned btrFullFlushEveryLookups;
++    unsigned btrLookupsSinceFlush = 0;
++
++    void maybeBtrFullFlush();
++
+     /**
+      * The per-thread predictor history. This is used to update the predictor
+      * as instructions are committed, or restore it to the proper state after
+@@ -519,6 +526,7 @@ class BPredUnit : public SimObject
+         statistics::Scalar indirectHits;
+         statistics::Scalar indirectMisses;
+         statistics::Scalar indirectMispredicted;
++        statistics::Scalar btrFullFlushes;
+ 
+     } stats;
+ 
+diff --git a/src/cpu/pred/simple_indirect.cc b/src/cpu/pred/simple_indirect.cc
+index 445564d..8f85d75 100644
+--- a/src/cpu/pred/simple_indirect.cc
++++ b/src/cpu/pred/simple_indirect.cc
+@@ -90,6 +90,7 @@ SimpleIndirectPredictor::reset()
+     for (unsigned i = 0; i < numSets; i++) {
+         for (unsigned j = 0; j < numWays; j++) {
+             targetCache[i][j].tag = 0;
++            targetCache[i][j].target.reset();
+         }
+     }
+ }
