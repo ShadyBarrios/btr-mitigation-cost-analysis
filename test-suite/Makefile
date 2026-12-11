@@ -4,7 +4,7 @@
 #   make M5=1       gem5 m5ops ROI binaries -> build/m5/      (reset/dump stats)
 #
 # M5=1 builds gem5's libm5 automatically if it is missing.
-# To run in gem5: ./run-gem5.sh (see README.md).
+# To run in gem5: ./run-test-suite.sh (see README.md).
 
 GEM5    ?= $(HOME)/gem5
 CC      ?= gcc

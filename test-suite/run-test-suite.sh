@@ -2,7 +2,7 @@
 # Run the test suite in gem5 across BTR flush settings and summarize the
 # measured region (ROI) of each run.
 #
-# Usage: ./run-gem5.sh [program...]        (default: all programs)
+# Usage: ./run-test-suite.sh [program...]        (default: all programs)
 #
 # Environment:
 #   GEM5        gem5 source tree                   (default: ~/gem5)

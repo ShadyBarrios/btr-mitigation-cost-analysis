@@ -23,7 +23,7 @@ There are two groups:
 | `common.h` | Shared helpers: ROI markers, deterministic PRNG, `scale` argument |
 | `Makefile` | Builds native or gem5 binaries (and gem5's `libm5`) |
 | `gem5-config.py` | gem5 SE-mode config: X86 O3 CPU, 32 kB L1I/L1D, DDR3, 1 GHz |
-| `run-gem5.sh` | Runs programs in gem5 across flush settings and prints a summary |
+| `run-test-suite.sh` | Runs programs in gem5 across flush settings and prints a summary |
 
 ## Requirements
 
@@ -63,12 +63,12 @@ the run.
 
 ## Running in gem5
 
-### Full sweep: `run-gem5.sh`
+### Full sweep: `run-test-suite.sh`
 
 ```
-./run-gem5.sh                                   # all programs, all flush settings
-./run-gem5.sh t1_indirect_interp t2_btb_footprint
-FLUSH="0 1000" JOBS=4 ./run-gem5.sh             # fewer settings, 4 runs in parallel
+./run-test-suite.sh                              # all programs, all flush settings
+./run-test-suite.sh t1_indirect_interp t2_btb_footprint
+FLUSH="0 1000" JOBS=4 ./run-test-suite.sh        # fewer settings, 4 runs in parallel
 ```
 
 The script builds the `M5=1` binaries, runs each program once per flush
@@ -139,40 +139,59 @@ normally does well.
 - `system.cpu.branchPred.corrected_0::CallIndirect`
 - `system.cpu.numCycles`, `system.cpu.ipc`
 
+**Measured baseline (unpatched gem5, no flush, scale 1):** 56.7M
+instructions, 17.9M cycles, IPC 3.16, **0 indirect mispredictions**, 104 decode
+squashes. The predictor learns the dispatch sequence completely, so the flush
+has real state to destroy.
+
 **Expected:** indirect mispredictions rise roughly with the number of flushes
 times the number of dispatch contexts that must be re-learned after each one.
 Overhead should grow as `BTR_FLUSH_EVERY` shrinks.
 
-### T2: `t2_btb_footprint`, large direct-branch footprint
+### T2: `t2_btb_footprint`, direct-branch BTB working set
 
 **Target:** the BTB invalidation (`btb->memInvalidate()`).
 
-**What it does:** 1024 distinct, non-inlined functions (`f_000` … `f_3ff`)
-are generated with preprocessor macros. Each function does a little
-arithmetic with its own constant, which stops the compiler from merging
-identical functions. The main loop calls all 1024 in a straight line from
-1024 separate direct call sites, 4000·scale times (about 4.1M calls at
-scale 1). The disassembly confirms all 1024 call sites survive compilation.
+**What it does:** 64 distinct, non-inlined functions (`f_00` … `f_3f`) are
+generated with preprocessor macros. Each function does a little arithmetic
+with its own constant, which stops the compiler from merging identical
+functions. The main loop calls all 64 in a straight line from 64 separate
+direct call sites, 64000·scale times (about 4.1M calls at scale 1). The
+disassembly confirms all 64 call sites survive compilation.
 
 **Why it targets the mitigation:** the program has no indirect branches and no
 data-dependent conditionals. Every branch is easy to predict, as long as its
-target is in the BTB. With ~2K branch PCs (calls plus returns), the code fills
-much of the BTB. After warm-up, the baseline should almost never miss. Each
+target is in the BTB. After warm-up, the baseline almost never misses. Each
 flush empties the BTB, so every call site misses once more and its taken
-branch gets redirected late, at decode. The cost per flush grows with
-`min(BTR_FLUSH_EVERY, footprint)`. When the flush interval is about 2K lookups
-or less, the BTB never fills back up. T2 isolates the BTB half of the
-mitigation and represents ordinary programs with a large code footprint. The
+branch gets redirected late, at decode. One loop iteration is about 130
+predictor lookups, so with `BTR_FLUSH_EVERY=1000` the BTB is rebuilt every ~8
+iterations. T2 isolates the BTB half of the mitigation on ordinary code. The
 existing results suggest this half drives most of the overhead:
-`squashBranchDecode` rises from 365 (off) to 47,825 (flush every 1k).
+`squashBranchDecode` rises from 365 (off) to 47,825 (flush every 1k) for
+`indirect_workload`.
+
+**Why only 64 functions:** gem5's default BTB (`SimpleBTB`) has 4096 entries,
+is direct-mapped, and on x86 uses `instShiftAmt=0`. It is indexed by the low
+12 bits of the PC, so it covers only a **4 KB window of code** before branches
+start evicting each other. T2's hot code is about 3 KB, so it fits. A first
+version with 1024 functions (~41 KB of code) thrashed the BTB even with no
+flush: one decode redirect per call (4.1M) and an IPC of 0.24. In that state
+the flush has nothing left to destroy, so its cost would be invisible. Any
+larger version of this test must keep its hot code under 4 KB, or the config
+must use a bigger or set-associative BTB.
+
+**Measured baseline (unpatched gem5, no flush, scale 1):** 32.8M instructions,
+32.6M cycles, IPC 1.01, 165 decode squashes, 348 mispredicts. BTB hits are
+about 50% of BTB lookups because returns are predicted by the RAS, not the
+BTB, so use `squashBranchDecode` rather than the BTB hit ratio as the main
+signal.
 
 **What to compare (baseline vs. flush):**
 - `system.cpu.branchPred.btrFullFlushes`
-- BTB lookups vs. hits (BTB hit ratio)
-- `system.cpu.bac.squashBranchDecode`
+- `system.cpu.bac.squashBranchDecode` (primary signal)
 - `system.cpu.branchPred.corrected_0::CallDirect`
+- BTB lookups vs. hits
 - `system.cpu.numCycles`, `system.cpu.ipc`
 
-**Expected:** BTB hit ratio near 100% on the baseline. It falls sharply as the
-flush interval approaches the program's ~2K-branch footprint, and decode
-redirects and cycles rise to match.
+**Expected:** decode squashes go from ~0 on the baseline to roughly
+(number of flushes × 64). Cycles rise to match as the flush interval shrinks.

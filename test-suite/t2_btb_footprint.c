@@ -1,19 +1,25 @@
 /*
- * T2 - Targeted: large direct-branch BTB footprint (BTB re-warm).
+ * T2 - Targeted: direct-branch BTB working set (BTB re-warm).
  *
- * 1024 distinct non-inlined functions are called from 1024 distinct direct
- * call sites in a straight-line loop body. There are no indirect branches and
- * no data-dependent conditionals, so every branch here is trivially
- * predictable *once its target is in the BTB*. After warm-up the baseline
- * should see ~0 BTB misses.
+ * 64 distinct non-inlined functions are called from 64 distinct direct call
+ * sites in a straight-line loop body. There are no indirect branches and no
+ * data-dependent conditionals, so every branch here is trivially predictable
+ * *once its target is in the BTB*.
+ *
+ * Sizing: gem5's default BTB (SimpleBTB) has 4096 entries, is direct-mapped,
+ * and on x86 uses instShiftAmt=0, so it is indexed by the low 12 bits of the
+ * PC and only covers a 4 KB window of code before branches alias. The hot code
+ * here (~3 KB: 64 x 32 B functions + call sites) fits inside that window, so
+ * the unmitigated baseline hits in the BTB on essentially every call after
+ * warm-up. (A larger footprint thrashes the BTB even without the mitigation
+ * and hides its cost.)
  *
  * The BTR full-flush patch calls btb->memInvalidate() every N branch-predictor
- * lookups. Each flush makes every one of the ~2K branch PCs here (calls +
- * returns) miss the BTB again, so each taken branch has to be redirected
- * later (at decode). Per-flush cost scales with min(N, footprint). With
- * N <= ~2K the BTB never warms up. The test isolates the BTB half of the
- * mitigation and shows its cost on ordinary large-code-footprint programs
- * (no indirect branches involved).
+ * lookups. Each flush makes every call site miss the BTB once more, so each
+ * taken call is redirected late (at decode). One loop iteration is ~130
+ * predictor lookups, so with N = 1000 the BTB is re-warmed every ~8
+ * iterations. The test isolates the BTB half of the mitigation and shows its
+ * cost on ordinary code (no indirect branches involved).
  *
  * Stats to compare (baseline vs. BTR_FLUSH_EVERY=N):
  *   system.cpu.branchPred.btrFullFlushes
@@ -26,7 +32,7 @@
  */
 #include "common.h"
 
-#define ITERS 4000
+#define ITERS 64000
 
 /* Each function gets a distinct constant (its hex id) so the compiler cannot
  * fold identical bodies together (-fipa-icf) and every call site keeps its own
@@ -37,19 +43,15 @@
 
 #define CALL(id) x = f_##id(x);
 
-/* 4 x 16 x 16 = 1024 expansions with ids 000..3ff. */
+/* 4 x 16 = 64 expansions with ids 00..3f. */
 #define L1(M, p) M(p##0) M(p##1) M(p##2) M(p##3) M(p##4) M(p##5) M(p##6)    \
                  M(p##7) M(p##8) M(p##9) M(p##a) M(p##b) M(p##c) M(p##d)    \
                  M(p##e) M(p##f)
-#define L2(M, p) L1(M, p##0) L1(M, p##1) L1(M, p##2) L1(M, p##3)            \
-                 L1(M, p##4) L1(M, p##5) L1(M, p##6) L1(M, p##7)            \
-                 L1(M, p##8) L1(M, p##9) L1(M, p##a) L1(M, p##b)            \
-                 L1(M, p##c) L1(M, p##d) L1(M, p##e) L1(M, p##f)
-#define L3(M)    L2(M, 0) L2(M, 1) L2(M, 2) L2(M, 3)
+#define L2(M)    L1(M, 0) L1(M, 1) L1(M, 2) L1(M, 3)
 
-L3(FN)
+L2(FN)
 
-#define NUM_FUNCS 1024
+#define NUM_FUNCS 64
 
 int main(int argc, char **argv)
 {
@@ -63,7 +65,7 @@ int main(int argc, char **argv)
 
     ROI_BEGIN();
     for (long it = 0; it < iters; it++) {
-        L3(CALL)
+        L2(CALL)
         checksum += x;
     }
     ROI_END();
