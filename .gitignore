@@ -1,3 +1,5 @@
 m5out
 *.out
 venv
+test-suite/build
+test-suite/m5runs
