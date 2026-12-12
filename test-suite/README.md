@@ -153,11 +153,22 @@ Overhead should grow as `BTR_FLUSH_EVERY` shrinks.
 **Target:** the BTB invalidation (`btb->memInvalidate()`).
 
 **What it does:** 64 distinct, non-inlined functions (`f_00` … `f_3f`) are
-generated with preprocessor macros. Each function does a little arithmetic
-with its own constant, which stops the compiler from merging identical
-functions. The main loop calls all 64 in a straight line from 64 separate
-direct call sites, 64000·scale times (about 4.1M calls at scale 1). The
-disassembly confirms all 64 call sites survive compilation.
+generated with preprocessor macros. Each function is two 1-cycle ALU ops
+(`(x ^ 0x1id) + 0xid`) with its own constants, which stops the compiler from
+merging identical functions. The main loop calls all 64 in a straight line
+from 64 separate direct call sites, 64000·scale times (about 4.1M calls at
+scale 1). Every call takes the loop counter as its argument and adds its result
+into one of 4 independent accumulators, so no call waits on another call's
+result. The disassembly confirms all 64 call sites survive compilation.
+
+**Why it's front-end bound:** the first version chained `x = f(x)` through a
+64-bit multiply. That made a ~5-cycle serial dependency per call (IPC 1.01,
+32.6M cycles). The flush did cause many more BTB misses, but each late
+redirect at decode overlapped with that chain, so total cycles barely changed.
+The current version has no meaningful back-end dependency, so the core is
+limited by how fast fetch can follow the call/return stream (~2.2 cycles per
+call). Every redirect the flush causes is now lost fetch bandwidth and shows
+up directly in `numCycles`.
 
 **Why it targets the mitigation:** the program has no indirect branches and no
 data-dependent conditionals. Every branch is easy to predict, as long as its
@@ -180,11 +191,11 @@ the flush has nothing left to destroy, so its cost would be invisible. Any
 larger version of this test must keep its hot code under 4 KB, or the config
 must use a bigger or set-associative BTB.
 
-**Measured baseline (unpatched gem5, no flush, scale 1):** 32.8M instructions,
-32.6M cycles, IPC 1.01, 165 decode squashes, 348 mispredicts. BTB hits are
-about 50% of BTB lookups because returns are predicted by the RAS, not the
-BTB, so use `squashBranchDecode` rather than the BTB hit ratio as the main
-signal.
+**Measured baseline (unpatched gem5, no flush, scale 1):** 25.0M instructions,
+9.10M cycles, IPC 2.74, 167 decode squashes, 182 mispredicts. BTB hits are
+about 50% of BTB lookups (4.16M / 8.26M) because returns are predicted by the
+RAS, not the BTB, so use `squashBranchDecode` rather than the BTB hit ratio as
+the main signal.
 
 **What to compare (baseline vs. flush):**
 - `system.cpu.branchPred.btrFullFlushes`
